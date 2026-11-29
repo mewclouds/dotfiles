@@ -4,7 +4,7 @@
 
     .DESCRIPTION
     Runs administrator-required setup through WinGet in a separate elevated
-    process, then installs user-level tools through Scoop, clones the dotfiles
+    process, installs user-level tools through WinGet, clones the dotfiles
     repository, and hands off to the Python orchestrator through uv.
 
     .PARAMETER SystemOnly
@@ -126,13 +126,17 @@ function Invoke-CheckedCommand {
 
         [string[]]$Arguments = @(),
 
-        [string]$Description = $Name
+        [string]$Description = $Name,
+
+        [uint32[]]$AllowedExitCodes = @()
     )
 
     $output = & $Name @Arguments
     $exitCode = $LASTEXITCODE
+    $unsignedExitCode = [System.BitConverter]::ToUInt32(
+        [System.BitConverter]::GetBytes([int]$exitCode), 0)
 
-    if ($exitCode -ne 0) {
+    if ($exitCode -ne 0 -and $unsignedExitCode -notin $AllowedExitCodes) {
         throw "$Description failed with exit code $exitCode."
     }
 
@@ -142,45 +146,35 @@ function Invoke-CheckedCommand {
 function Install-BootstrapPackage {
     <#
     .SYNOPSIS
-    Installs a package through the selected Windows package manager.
+    Installs a package through WinGet.
 
     .DESCRIPTION
-    Keeps package-manager-specific arguments in one place while sharing the
-    same native-command failure handling for WinGet and Scoop.
-
-    .PARAMETER Manager
-    Package manager to use: WinGet or Scoop.
+    Treats WinGet's already-installed and no-applicable-update results as
+    success so the bootstrap can be safely rerun.
 
     .PARAMETER Id
-    Package identifier understood by the selected manager.
+    WinGet package identifier.
     #>
     param(
-        [Parameter(Mandatory = $true)]
-        [ValidateSet('WinGet', 'Scoop')]
-        [string]$Manager,
-
         [Parameter(Mandatory = $true)]
         [string]$Id
     )
 
-    switch ($Manager) {
-        'WinGet' {
-            $commandName = 'winget'
-            $arguments = @(
-                'install', '--id', $Id, '--exact',
-                '--accept-package-agreements', '--accept-source-agreements', '--silent'
-            )
-        }
-        'Scoop' {
-            $commandName = 'scoop'
-            $arguments = @('install', $Id)
-        }
-    }
+    $arguments = @(
+        'install', '--id', $Id, '--exact', '--source', 'winget',
+        '--accept-package-agreements', '--accept-source-agreements', '--silent'
+    )
 
-    Write-Host "Installing $Id through $Manager..." -ForegroundColor Cyan
-    $description = "$Manager installation of $Id"
-    Invoke-CheckedCommand -Name $commandName -Arguments $arguments `
-        -Description $description | Out-Host
+    $allowedExitCodes = @(
+        [Convert]::ToUInt32('8A15002B', 16)  # update not applicable
+        [Convert]::ToUInt32('8A150061', 16)  # package already installed
+        [Convert]::ToUInt32('8A15010D', 16)  # install already installed
+    )
+
+    Write-Host "Installing $Id through WinGet..." -ForegroundColor Cyan
+    Invoke-CheckedCommand -Name 'winget' -Arguments $arguments `
+        -Description "WinGet installation of $Id" `
+        -AllowedExitCodes $allowedExitCodes | Out-Host
 }
 
 function Invoke-SystemOnlySetup {
@@ -190,7 +184,7 @@ function Invoke-SystemOnlySetup {
 
     .DESCRIPTION
     This phase is isolated because the normal bootstrap process must remain
-    non-elevated for per-user package managers such as Scoop.
+    non-elevated for user-scoped portable packages.
     #>
     if (-not (Test-IsAdministrator)) {
         throw 'SystemOnly setup must run in an elevated PowerShell process.'
@@ -218,72 +212,24 @@ function Invoke-SystemOnlySetup {
 
     if ($PSVersionTable.PSVersion.Major -lt 7) {
         Write-Host 'PowerShell 7 is required. Installing it now...' -ForegroundColor Yellow
-        Install-BootstrapPackage -Manager WinGet -Id 'Microsoft.PowerShell'
+        Install-BootstrapPackage -Id 'Microsoft.PowerShell'
         Write-Host 'PowerShell 7 was installed. Run this bootstrap again from pwsh.' -ForegroundColor Green
         return $false
     }
 
     [Environment]::SetEnvironmentVariable('POWERSHELL_TELEMETRY_OPTOUT', '1', 'Machine')
 
-    # Requirements needed before the user-level setup can continue.
-    Install-BootstrapPackage -Manager WinGet -Id 'Git.Git'
-    Install-BootstrapPackage -Manager WinGet -Id 'GitHub.cli'
-    Install-BootstrapPackage -Manager WinGet -Id 'Bitwarden.CLI'
-    Install-BootstrapPackage -Manager WinGet -Id 'astral-sh.uv'
+    # Install machine-wide packages in the elevated phase. WinGet refuses
+    # user-scoped portable installs when running with an elevated token.
+    Install-BootstrapPackage -Id 'Git.Git'
+    Install-BootstrapPackage -Id 'GitHub.cli'
+    Install-BootstrapPackage -Id 'gerardog.gsudo'
 
     $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $env:Path = "$machinePath;$userPath"
-
-    Install-BootstrapPackage -Manager WinGet -Id 'FiloSottile.age'
-    Install-BootstrapPackage -Manager WinGet -Id 'gerardog.gsudo'
 
     return $true
-}
-
-function Install-ScoopTooling {
-    <#
-    .SYNOPSIS
-    Installs the user-level tools required by the bootstrap.
-
-    .DESCRIPTION
-    Scoop is intentionally run in the original non-elevated process so its
-    shims, applications, and PATH changes belong to the current user.
-    #>
-    param()
-
-    # The elevated child installed Git through WinGet, but this process still
-    # holds the environment it started with. Scoop needs Git on PATH before it
-    # can add a bucket, so re-read the stored PATH first.
-    $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $env:Path = "$machinePath;$userPath"
-
-    if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) {
-        Write-Host 'Installing Scoop for the current user...' -ForegroundColor Cyan
-        Invoke-RestMethod -Uri 'https://get.scoop.sh' | Invoke-Expression
-    }
-
-    $scoopShims = Join-Path $HOME 'scoop\shims'
-    $env:Path = "$scoopShims;$env:Path"
-
-    Install-BootstrapPackage -Manager Scoop -Id '7zip'
-
-    $bucketList = Invoke-CheckedCommand -Name 'scoop' -Arguments @('bucket', 'list') `
-        -Description 'Scoop bucket list' | Out-String
-    if ($bucketList -notmatch '(?m)^\s*extras\s') {
-        Invoke-CheckedCommand -Name 'scoop' -Arguments @('bucket', 'add', 'extras') `
-            -Description 'Scoop extras bucket setup' | Out-Host
-    }
-
-    # Scoop prints this as a manual follow-up step after installing 7zip; the
-    # target registry key is under HKEY_CURRENT_USER, so no elevation is needed.
-    $sevenZipAppDirectory = Join-Path $HOME 'scoop\\apps\\7zip\\current'
-    Invoke-CheckedCommand -Name 'reg' `
-        -Arguments @('import', (Join-Path $sevenZipAppDirectory 'install-context.reg')) `
-        -Description '7-Zip context menu registration' | Out-Null
-
-    $env:Path = "$scoopShims;$machinePath;$userPath"
 }
 
 if ($SystemOnly) {
@@ -302,7 +248,18 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
 }
 
 Invoke-SystemBootstrap
-Install-ScoopTooling
+
+# Install portable tools from the non-elevated process so they are scoped to
+# the current user rather than the elevated administrator account.
+Install-BootstrapPackage -Id 'Bitwarden.CLI'
+Install-BootstrapPackage -Id 'astral-sh.uv'
+Install-BootstrapPackage -Id 'FiloSottile.age'
+
+# The elevated child installed the machine-wide tools, but this process still
+# holds its original environment. Re-read PATH so they are available here.
+$machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+$env:Path = "$machinePath;$userPath"
 
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     throw 'Git was installed through WinGet but is not available on PATH.'
